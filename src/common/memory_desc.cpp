@@ -184,7 +184,7 @@ status_t memory_desc_strides_check(
                     "strides", d);
 
         using namespace data_type;
-        if (utils::one_of(md.data_type, s4, u4, f4_e2m1)) {
+        if (utils::one_of(md.data_type, s4, u4, f4_e2m1, f4_e3m0)) {
             VCONDCHECK(common, create, check, memory,
                     IMPLICATION(strides[d] > 1, strides[d] % 2 == 0),
                     status::invalid_arguments, VERBOSE_BAD_DIM, "strides", d);
