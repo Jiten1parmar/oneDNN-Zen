@@ -281,13 +281,9 @@ status_t create_kernels(ze_device_handle_t device, ze_context_handle_t context,
             assert(!kernel_name.empty());
             if (kernel_name.empty()) return status::runtime_error;
         }
-        ze_kernel_desc_t kernel_desc {};
-        kernel_desc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
-        kernel_desc.pKernelName = kernel_name.c_str();
 
         ze_kernel_handle_t kernel;
-        ZE_CHECK(xpu::ze::zeKernelCreate(*module_ptr, &kernel_desc, &kernel));
-
+        CHECK(xpu::ze::create_kernel(kernel, *module_ptr, kernel_name));
         kernels[i] = kernel;
     }
 
