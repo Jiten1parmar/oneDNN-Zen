@@ -70,6 +70,28 @@ bool matches_preloadable_rhs(
 
 } // namespace
 
+std::vector<data_type_t> preloaded_rhs_dts(
+        const postops_config_t &cfg, int max_regs) {
+    static_assert(!use_exact_tail_scalar_bcast,
+            "an exact tail makes the injector read every argument itself");
+    assert(cfg.post_ops && cfg.dst_md);
+
+    const memory_desc_wrapper dst_d(*cfg.dst_md);
+    std::vector<data_type_t> dts = binary_injector::get_preloadable_rhs_arg_dts(
+            *cfg.post_ops, dst_d, cfg.bcast_set);
+
+    // The first `max_regs` arguments the injector can take in registers.
+    int n_loaded = 0;
+    for (data_type_t &dt : dts) {
+        if (dt == data_type::undef) continue;
+        if (n_loaded < max_regs)
+            n_loaded++;
+        else
+            dt = data_type::undef;
+    }
+    return dts;
+}
+
 int n_inject_postops_workspace_vecs(cpu_isa_t isa, const post_ops_t &post_ops) {
     // The eltwise static params of `postops_injector_t` keep the default
     // `is_fwd`, true.
@@ -77,33 +99,32 @@ int n_inject_postops_workspace_vecs(cpu_isa_t isa, const post_ops_t &post_ops) {
             post_ops, isa, /*is_fwd=*/true, injector::aux_vecs_t::all);
 }
 
+bool inject_postops_needs_base_ptr(
+        const post_ops_t &post_ops, const memory_desc_t &dst_md) {
+    return post_ops.find(primitive_kind::sum) != -1
+            || binary_injector::any_binary_postop_rhs_non_scalar_broadcast(
+                    post_ops, memory_desc_wrapper(dst_md));
+}
+
 std::vector<vreg_t> preload_inject_postops_rhs(
         ir_t &ir, const postops_config_t &cfg, int max_regs) {
-    static_assert(!use_exact_tail_scalar_bcast,
-            "an exact tail makes the injector read every argument itself");
-    assert(cfg.post_ops && cfg.dst_md);
-
-    const std::vector<data_type_t> dts
-            = binary_injector::get_preloadable_rhs_arg_dts(*cfg.post_ops,
-                    memory_desc_wrapper(*cfg.dst_md), cfg.bcast_set);
-    const bool any_preloadable = std::any_of(dts.begin(), dts.end(),
+    const std::vector<data_type_t> dts = preloaded_rhs_dts(cfg, max_regs);
+    const bool any_loaded = std::any_of(dts.begin(), dts.end(),
             [](data_type_t dt) { return dt != data_type::undef; });
-    if (max_regs <= 0 || !any_preloadable) return {};
+    if (!any_loaded) return {};
 
     // The argument array holds a pointer to each argument.
     const vreg_t args = ir.new_gpr();
     ir.load_param(args, cfg.rhs_arg_offset);
 
     std::vector<vreg_t> rhs(dts.size(), vreg_t::none);
-    int n_loaded = 0;
-    for (size_t i = 0; i < dts.size() && n_loaded < max_regs; i++) {
+    for (size_t i = 0; i < dts.size(); i++) {
         if (dts[i] == data_type::undef) continue;
 
         const vreg_t ptr = ir.new_gpr();
         ir.load(ptr, args, (dim_t)(i * sizeof(const void *)));
         rhs[i] = ir.new_vec(data_type::f32);
         ir.vload_bcast(rhs[i], ptr, 0, dts[i]);
-        n_loaded++;
     }
     return rhs;
 }
@@ -164,6 +185,7 @@ postops_injector_t::postops_injector_t(jit_generator_t &gen, cpu_isa_t isa,
     // reads the previous destination value through those same arguments.
     needs_rhs_args_ = post_ops.find(primitive_kind::binary) != -1
             || post_ops.find(primitive_kind::prelu) != -1 || with_sum_;
+    needs_base_ptr_ = inject_postops_needs_base_ptr(post_ops, dst_md);
     preloadable_rhs_arg_dts_ = binary_injector::get_preloadable_rhs_arg_dts(
             post_ops, dst_d, bcast_set);
 }
@@ -191,6 +213,8 @@ void postops_injector_t::inject(const std::vector<int> &acc_phys, int base_phys,
     JIT_ASSERT(matches_preloadable_rhs(
                        preloaded_rhs_phys, preloadable_rhs_arg_dts_)
             && "inject_postops: preloaded arguments do not match the chain");
+    JIT_ASSERT((base_phys >= 0 || !needs_base_ptr_)
+            && "inject_postops: the post-ops need a base pointer");
 
     injector_utils::vmm_index_set_t vmm_idxs;
     for (int idx : acc_phys)
@@ -221,15 +245,17 @@ void postops_injector_t::inject(const std::vector<int> &acc_phys, int base_phys,
     // in bounds. `init()` has put that pattern in the tail opmask.
     const bool is_tail = tail_elems_ > 0 && n_elems == tail_elems_;
 
-    // Map each accumulator to its destination address. A binary post-op uses it
-    // to locate the corresponding right-hand-side slice, and the sum operation
-    // uses it to access the previous destination value.
+    // Map each accumulator to its destination address when there is a base. A
+    // binary post-op uses it to locate the corresponding right-hand-side slice,
+    // and the sum operation uses it to access the previous destination value.
     binary_injector::rhs_arg_dynamic_params_t rhs_args;
-    const Xbyak::Reg64 out_reg(base_phys);
     for (size_t i = 0; i < acc_phys.size(); i++) {
-        rhs_args.vmm_idx_to_out_reg.emplace(acc_phys[i], out_reg);
-        rhs_args.vmm_idx_to_out_elem_off_val.emplace(
-                acc_phys[i], (size_t)out_byte_off[i]);
+        if (base_phys >= 0) {
+            rhs_args.vmm_idx_to_out_reg.emplace(
+                    acc_phys[i], Xbyak::Reg64(base_phys));
+            rhs_args.vmm_idx_to_out_elem_off_val.emplace(
+                    acc_phys[i], (size_t)out_byte_off[i]);
+        }
         if (is_tail) rhs_args.vmm_tail_idx_.emplace(acc_phys[i]);
     }
 

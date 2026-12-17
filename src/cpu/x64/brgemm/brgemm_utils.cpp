@@ -574,7 +574,6 @@ status_t brgemm_blocking_tmm(brgemm_desc_t *brg) {
         const size_t eff_K = static_cast<size_t>(
                 static_cast<float>(brg->reduce_dim * brg->typesize_A)
                 * brg->brgattr.K_koef);
-        const auto low_K = (L1 - 4 * 1024) / (6 * 16);
 
         // TODO: if rdb_tail != 0 then we should limit
         // blocking because we need extra tiles for A and B to load rdb_tail
@@ -587,8 +586,13 @@ status_t brgemm_blocking_tmm(brgemm_desc_t *brg) {
         if (everyone_is(false, bdb_block_tail, ldb_tail_16)) {
             // try to use 1x(4|5) or (4|5)x1 decomposition for specific
             // range of K
-            const auto upper_K5 = (L1 - 5 * 1024) / (5 * 16);
-            const auto upper_K4 = (L1 - 4 * 1024) / (4 * 16);
+            constexpr auto reserve_4 = 4 * brgemm_desc_t::tilesize;
+            constexpr auto reserve_5 = 5 * brgemm_desc_t::tilesize;
+            const auto available_L1_4 = L1 > reserve_4 ? L1 - reserve_4 : 0;
+            const auto available_L1_5 = L1 > reserve_5 ? L1 - reserve_5 : 0;
+            const auto low_K = available_L1_4 / (6 * 16);
+            const auto upper_K5 = available_L1_5 / (5 * 16);
+            const auto upper_K4 = available_L1_4 / (4 * 16);
             const bool K5_fit_L1 = (low_K <= eff_K && eff_K < upper_K5);
             const bool K4_fit_L1 = (low_K <= eff_K && eff_K < upper_K4);
             const bool bd_big = (BD > 32);
@@ -1136,19 +1140,25 @@ status_t brdgmm_blocking(brgemm_desc_t *brg) {
     const int max_n_block2 = max_n_block2_vmms / n_block1_num_steps;
     n_block2 = static_cast<int>(nstl::min<dim_t>(max_n_block2, nb_n_block1));
 
-    const int aux_vregs
-            = jit_brdgmm_kernel_t<Xbyak::Zmm>::get_aux_vmm_count(*brg);
-    const int compute_vregs
-            = jit_brdgmm_kernel_t<Xbyak::Zmm>::get_compute_vmm_count(*brg);
     const int bf16_emu_vregs = brg->is_bf16_emu * 4;
     const int postops_regs = brg->attr()
             ? injector::aux_vec_count(
                       brg->attr()->post_ops_, brg->isa_impl, true)
             : 0;
 
-    const int max_acc_vmms = max_vregs
-            - nstl::max(postops_regs,
-                    nstl::max(compute_vregs + aux_vregs, bf16_emu_vregs));
+    // The number of vmms available for accumulators depends on whether bs
+    // grouping is used, so it has to be recomputed if grouping gets disabled.
+    auto get_max_acc_vmms = [&]() {
+        const int aux_vregs
+                = jit_brdgmm_kernel_t<Xbyak::Zmm>::get_aux_vmm_count(*brg);
+        const int compute_vregs
+                = jit_brdgmm_kernel_t<Xbyak::Zmm>::get_compute_vmm_count(*brg);
+        return max_vregs
+                - nstl::max(postops_regs,
+                        nstl::max(compute_vregs + aux_vregs, bf16_emu_vregs));
+    };
+
+    int max_acc_vmms = get_max_acc_vmms();
 
     if (brg->brgattr.hint_bs_group > 1) {
         // Check if we can actually apply bs grouping
@@ -1156,7 +1166,10 @@ status_t brdgmm_blocking(brgemm_desc_t *brg) {
                 = (max_acc_vmms / (2 * n_block1_num_steps)
                           - brg->brgattr.hint_bs_group + 1)
                 / 2;
-        if (min_possible_m_block2 < 1) brg->bs_group = 1;
+        if (min_possible_m_block2 < 1) {
+            brg->bs_group = 1;
+            max_acc_vmms = get_max_acc_vmms();
+        }
     }
 
     if (brg->bs_group > 1) n_block2 = n_block2 % 2 == 0 ? 2 : 1;

@@ -444,7 +444,8 @@ struct DNNL_API ir_t {
     // leading elements are valid, `preloaded_rhs` which right-hand-side
     // arguments are already in registers, and `use_workspace` whether the
     // allocator provides the workspace registers or the injector picks them
-    // itself (see `inject_postops_args_t`).
+    // itself (see `inject_postops_args_t`). `base_ptr` can be `none` when
+    // `inject_postops_needs_base_ptr()` is false.
     void inject_postops(const std::vector<vreg_t> &acc, vreg_t base_ptr,
             const std::vector<dim_t> &out_byte_off, int n_elems,
             const std::vector<vreg_t> &preloaded_rhs = {},
@@ -605,6 +606,15 @@ void emit_loop_reg(ir_t &ir, vreg_t count_reg, body_t body) {
 // A builder uses it to predict the size of a kernel with more loops unrolled
 // from an IR it has built, without building that IR.
 dim_t n_ops_unrolled(const ir_t &ir, int n_levels);
+
+// Returns the number of `inject_postops` operations `ir` would have with every
+// loop of its `n_levels` innermost nesting levels unrolled, as
+// `n_ops_unrolled()` counts operations.
+//
+// A builder uses it to predict the size of the `inject_postops` operations
+// apart from the other operations, since one of them emits far more code than
+// an average operation.
+dim_t n_inject_postops_unrolled(const ir_t &ir, int n_levels);
 
 } // namespace ir
 } // namespace x64
